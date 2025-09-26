@@ -37,10 +37,11 @@ interface WorkflowStore {
   loadWorkflow: (workflowId: string) => Promise<void>;
   saveWorkflow: () => Promise<void>;
   createWorkflow: (name: string, description?: string) => void;
-  
+
   // Execution
   executeWorkflow: () => Promise<void>;
   stopExecution: () => void;
+  pollExecutionStatus: (executionId: string) => Promise<void>;
   updateNodeExecution: (nodeId: string, execution: Partial<NodeExecution>) => void;
   
   // History
@@ -185,38 +186,38 @@ export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
   
   // Execution management
   executeWorkflow: async () => {
-    const { workflowId, nodes, edges } = get();
-    
-    if (!workflowId) {
-      console.error('Cannot execute workflow: no workflow ID');
-      return;
-    }
-    
-    set({ isExecuting: true });
-    
+    const { nodes, edges } = get();
+    const workflowId = `workflow_${Date.now()}`;
+
+    set({ isExecuting: true, workflowId });
+
     try {
-      // Create execution record
-      const execution: WorkflowExecution = {
-        id: `exec_${Date.now()}`,
-        workflowId,
-        status: 'running',
-        startedAt: new Date(),
-        nodes: nodes.map(node => ({
-          id: `${execution.id}_${node.id}`,
-          nodeId: node.id,
-          agentId: node.data.agentId,
-          status: 'pending',
-        })),
-        logs: [],
-      };
-      
-      set({ currentExecution: execution });
-      
-      // TODO: Implement actual workflow execution
-      // This would involve calling agents in the correct order based on the graph
-      
+      // Execute workflow using new API
+      const response = await fetch('/api/workflow/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workflowId,
+          nodes,
+          edges,
+          input: {} // Default empty input
+        })
+      });
+
+      const result = await response.json();
+
+      if (result.success) {
+        const executionId = result.executionId;
+
+        // Start polling for execution status
+        get().pollExecutionStatus(executionId);
+      } else {
+        throw new Error(result.error || 'Execution failed');
+      }
+
     } catch (error) {
       console.error('Failed to execute workflow:', error);
+      set({ isExecuting: false });
     }
   },
   
@@ -228,12 +229,75 @@ export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
         status: 'cancelled' as const,
         completedAt: new Date(),
       };
-      set({ 
+      set({
         currentExecution: updatedExecution,
         isExecuting: false,
       });
       get().addExecutionToHistory(updatedExecution);
     }
+  },
+
+  // New method for polling execution status
+  pollExecutionStatus: async (executionId: string) => {
+    const pollInterval = 1000; // Poll every second
+
+    const poll = async () => {
+      try {
+        const response = await fetch(`/api/workflow/status/${executionId}`);
+        const result = await response.json();
+
+        if (result.success) {
+          const { execution, stats } = result;
+
+          // Update current execution state
+          const workflowExecution: WorkflowExecution = {
+            id: execution.id,
+            workflowId: execution.workflowId,
+            status: execution.status,
+            startedAt: new Date(execution.startedAt),
+            completedAt: execution.completedAt ? new Date(execution.completedAt) : undefined,
+            nodes: execution.nodes.map((node: any) => ({
+              id: `${execution.id}_${node.id}`,
+              nodeId: node.id,
+              agentId: node.agentId,
+              status: node.status,
+              result: node.result,
+              error: node.error,
+              executionTime: node.executionTime,
+              startedAt: node.startedAt ? new Date(node.startedAt) : undefined,
+              completedAt: node.completedAt ? new Date(node.completedAt) : undefined,
+            })),
+            logs: [], // Will be populated with real logs
+          };
+
+          set({ currentExecution: workflowExecution });
+
+          // Update node visual status
+          execution.nodes.forEach((node: any) => {
+            get().updateNodeData(node.id, {
+              status: node.status,
+              result: node.result,
+              error: node.error
+            });
+          });
+
+          // Continue polling if still running
+          if (execution.status === 'running') {
+            setTimeout(poll, pollInterval);
+          } else {
+            // Execution finished
+            set({ isExecuting: false });
+            get().addExecutionToHistory(workflowExecution);
+          }
+        }
+      } catch (error) {
+        console.error('Failed to poll execution status:', error);
+        set({ isExecuting: false });
+      }
+    };
+
+    // Start polling
+    poll();
   },
   
   updateNodeExecution: (nodeId, execution) => {
